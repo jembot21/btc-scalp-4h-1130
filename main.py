@@ -1,14 +1,17 @@
 """Long-only cbBTC trend-and-scalp bot for agent-fun/bars-replay/v1.
 
 A trend lot enters when EMA(15) exceeds EMA(40) by 15 basis points,
-spending 88% of marked equity when cash permits. It exits when that spread
+spending 85% of marked equity when cash permits. It exits when that spread
 falls below -15 bps or the close falls 120 bps from its peak close or
 actual entry fill.
-A separate $102 scalp lot seeks a 30-bps gain over its actual buy fill,
-or exits after two bars, then waits 13 bars from its sell fill to re-enter.
+A separate $102 activity lot is a pace-keeper for the >=20-filled-trades
+guardrail per 240-bar block. It buys only when block fills fall behind
+23 * bars_in_block / 240 - 2, and at least six bars after its last exit fill.
+It seeks a 45-bps gain over its actual buy fill, or exits after four bars.
 The two lots share one CBBTC position; orders are serialized and trend
-orders take priority. Small scalp sizing limits the cost of maintaining
-activity during quiet periods; the trend lot supplies directional upside.
+orders take priority. The activity lot exists to satisfy the guardrail at
+minimum cost; directional gains depend on the trend lot. Pace is a target,
+not a guarantee when fills are rejected or funds are insufficient.
 
 Fills, not submitted orders, establish quantity, entry price and holding
 age. History updates through warmup, but orders wait until scoring starts.
@@ -30,11 +33,13 @@ FAST = 15
 SLOW = 40
 TREND_BPS = 15
 TRAIL_BPS = 120
-CORE_SIZE_BPS = 8800
+CORE_SIZE_BPS = 8500
 SCALP_USDC = 102
-SCALP_TARGET_BPS = 30
-SCALP_HOLD = 2
-SCALP_COOLDOWN = 13
+SCALP_TARGET_BPS = 45
+SCALP_HOLD = 4
+SCALP_COOLDOWN = 6
+SCALP_PACE_FILLS = 23
+SCALP_PACE_BUFFER = 2
 MAX_SLIPPAGE_BPS = 500
 BLOCK_BARS = 240
 
@@ -48,11 +53,21 @@ class Strategy:
         self.entry_seq = {"core": 0, "scalp": 0}
         self.peak = 0
         self.last_scalp_exit = -10**9
+        self.block = None
+        self.block_fills = 0
 
     def on_batch(self, state, batch):
+        elapsed_ms = state.t - state.hello["first_close_ms"] - state.warmup_bars * 60_000
+        block = max(0, elapsed_ms // (BLOCK_BARS * 60_000))
+        bars_in_block = (elapsed_ms // 60_000) % BLOCK_BARS
+        if block != self.block:
+            self.block = block
+            self.block_fills = 0
+
         for fill in batch["fills"]:
             if fill["symbol"] != SYMBOL or fill["status"] != "filled":
                 continue
+            self.block_fills += 1
             lot = fill["client_id"].split("-", 1)[0]
             if lot == "all" and fill["side"] == "sell":
                 self.qty = {"core": 0, "scalp": 0}
@@ -82,10 +97,8 @@ class Strategy:
             self.slow = close * (2 / (SLOW + 1)) + self.slow * (1 - 2 / (SLOW + 1))
         self.peak = max(self.peak, close) if self.qty["core"] else close
 
-        elapsed_ms = state.t - state.hello["first_close_ms"] - state.warmup_bars * 60_000
-        block = max(0, elapsed_ms // (BLOCK_BARS * 60_000))
         last_close_ms = state.hello["first_close_ms"] + (
-            state.warmup_bars + block * BLOCK_BARS + 239
+            state.warmup_bars + block * BLOCK_BARS + BLOCK_BARS - 1
         ) * 60_000
         if state.warming_up or state.t >= last_close_ms:
             return []
@@ -105,7 +118,11 @@ class Strategy:
             target = close * BPS >= self.entry_price["scalp"] * (BPS + SCALP_TARGET_BPS)
             if held >= SCALP_HOLD or target:
                 return self.sell(state, "scalp")
-        elif state.seq - self.last_scalp_exit >= SCALP_COOLDOWN:
+        elif (
+            self.block_fills * BLOCK_BARS
+            < SCALP_PACE_FILLS * bars_in_block - SCALP_PACE_BUFFER * BLOCK_BARS
+            and state.seq - self.last_scalp_exit >= SCALP_COOLDOWN
+        ):
             return self.buy(state, "scalp", SCALP_USDC * 10 ** state.hello["capital"]["quote_scale"])
         return []
 
@@ -125,7 +142,8 @@ class Strategy:
         if position is None or not position.qty:
             return []
         quantity = min(self.qty[lot], position.qty)
-        minimum = int(state.hello["fees"]["min_notional_quote_units"])
+        minimum = max(100 * 10 ** state.hello["capital"]["quote_scale"],
+                      int(state.hello["fees"]["min_notional_quote_units"]))
         if not quantity:
             return []
         if quantity < position.qty and state.value(SYMBOL, quantity) < minimum:
